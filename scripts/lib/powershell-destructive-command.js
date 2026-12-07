@@ -74,6 +74,10 @@ const ALIAS_PARAMETER_ABBREVIATIONS = Object.freeze({
   wi: 'whatif', cf: 'confirm', vb: 'verbose', db: 'debug',
 });
 const MAX_SCAN_DEPTH = 4;
+// Script blocks ({...}) are substrings of source that is already being scanned, so
+// they do not spend the budget above. Parenthesized values still do, because they
+// can produce the text of a command that the scan has to recover.
+const MAX_BLOCK_DEPTH = 32;
 const MAX_CONTEXT_LENGTH = 4096;
 const DYNAMIC_EXECUTION_MARKER = '__ecc_dynamic_execution__';
 
@@ -868,6 +872,7 @@ function queueContainerBody(scan, container, group, info) {
     const executesNestedScriptBlocks = isScriptBlock && /^switch\b/i.test(clause);
     scan.bodies.push({
       body: group.body,
+      isScriptBlock,
       options: {
         executeBareScriptBlocks: Boolean(options.executeBareScriptBlocks) ||
           invokedAfter || executesNestedScriptBlocks ||
@@ -1315,6 +1320,14 @@ function addNestedScan(payload, depth, findings, analysis, options = {}, scanSta
     return;
   }
   scanPowerShell(payload, depth + 1, findings, analysis, options, scanState);
+}
+
+function addBlockScan(payload, depth, findings, analysis, options, state) {
+  if (options.blockDepth > MAX_BLOCK_DEPTH) {
+    findings.add(RULE_IDS.SCAN_DEPTH_EXCEEDED);
+    return;
+  }
+  scanPowerShell(payload, depth, findings, analysis, options, state);
 }
 
 function staticTokenValue(tokens, index, state, findings, inline = false) {
@@ -2185,12 +2198,18 @@ function scanPowerShell(command, depth, findings, analysis = null, options = {},
     ...options,
     staticScalars: state.staticScalars,
   });
+  const blockDepth = options.blockDepth || 0;
   for (const definition of deferredFunctions) {
-    registerDeferredFunction(state, { ...definition, depth });
+    registerDeferredFunction(state, { ...definition, depth, blockDepth: blockDepth + 1 });
   }
   recordInvokedBlockVariables(unquoted, state);
   for (const entry of bodies) {
-    addNestedScan(entry.body, depth, findings, analysis, entry.options, state);
+    if (entry.isScriptBlock) {
+      const blockOptions = { ...entry.options, blockDepth: blockDepth + 1 };
+      addBlockScan(entry.body, depth, findings, analysis, blockOptions, state);
+    } else {
+      addNestedScan(entry.body, depth, findings, analysis, { ...entry.options, blockDepth }, state);
+    }
   }
 
   for (const statement of parseStatements(outer)) {
@@ -2210,6 +2229,12 @@ function resolveDeferredFunctions(findings, analysis, state) {
       const options = definition.functionName.startsWith('__class__:')
         ? { executeBareScriptBlocks: true }
         : {};
+      // A deferred body is still a script block at the place it was defined.
+      if (definition.blockDepth > MAX_BLOCK_DEPTH) {
+        findings.add(RULE_IDS.SCAN_DEPTH_EXCEEDED);
+        continue;
+      }
+      options.blockDepth = definition.blockDepth;
       addNestedScan(definition.body, definition.depth, findings, analysis, options, state);
     }
   }
